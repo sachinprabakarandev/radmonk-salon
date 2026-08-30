@@ -1,0 +1,44 @@
+services:
+  mongo:
+    container_name: salon-mongo-container
+    image: mongo:7
+    ports:
+      - "27017:27017"
+    volumes:
+      - mongo-data:/data/db
+
+  backend:
+    container_name: salon-backend-container
+    build: .
+    ports:
+      - "8081:8081"
+    env_file:
+      - .env
+    environment:
+      - SPRING_DATA_MONGODB_URI=mongodb://mongo:27017/SALON
+      - SPRING_DATA_MONGODB_DATABASE=SALON
+    depends_on:
+      - mongo
+
+  frontend:
+    container_name: salon-frontend-container
+    build: ./frontend
+    ports:
+      - "3000:3000"
+    depends_on:
+      - backend
+
+  fastapi:
+    container_name: salon-fastapi-container
+    build:
+      context: .
+      dockerfile: Dockerfile.fastapi
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env
+    depends_on:
+      - backend
+
+volumes:
+  mongo-data:

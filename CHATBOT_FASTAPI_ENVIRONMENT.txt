@@ -1,0 +1,648 @@
+SALON CHATBOT FASTAPI ENVIRONMENT AND AGENTIC AI WORKFLOW
+=========================================================
+
+Document purpose
+----------------
+This document explains the Python FastAPI chatbot environment, every Python
+module, the agent workflow, the conversation-memory lifecycle, RAG behavior,
+Groq integration, and communication with the Spring Boot application.
+
+This describes the code currently present in the repository. It also records
+known implementation gaps so they are not mistaken for completed features.
+
+
+1. HIGH-LEVEL ARCHITECTURE
+--------------------------
+
+The repository contains three application layers:
+
+1. Next.js frontend
+   - Runs by default at http://localhost:3000.
+   - Handles user login, registration, booking UI, admin UI, and logout.
+   - Calls both the Spring Boot API and the FastAPI chatbot API.
+
+2. Python FastAPI chatbot service
+   - Runs by default at http://localhost:8000.
+   - Swagger UI is available at http://localhost:8000/docs.
+   - Receives conversational messages.
+   - Uses an LLM classifier to select the correct agent.
+   - Stores temporary conversation memory until logout.
+   - Calls Spring Boot APIs when a chatbot booking reaches confirmation.
+
+3. Spring Boot business service
+   - Runs at http://localhost:8081.
+   - Owns persistent salon data in MongoDB.
+   - Handles users, stylists, bookings, rewards, feedback, and admin actions.
+
+Data flow:
+
+User
+  -> Next.js frontend or FastAPI Swagger UI
+  -> FastAPI /chat
+  -> conversation memory
+  -> router agent
+  -> booking agent OR salon-info agent OR general RAG agent
+  -> Groq LLM and/or Spring Boot API
+  -> MongoDB through Spring Boot
+  -> chatbot response
+
+
+2. PYTHON ENVIRONMENT
+---------------------
+
+Python dependencies are listed in requirements.txt:
+
+- fastapi
+- uvicorn
+- pydantic
+- python-dotenv
+- sentence-transformers
+- faiss-cpu
+- langchain
+- langgraph
+- requests
+- groq
+
+Important environment variables:
+
+- GROQ_API_KEY
+  Required by app/llm/groq_client.py to call the Groq chat completion API.
+
+- GROQ_MODEL
+  Optional. Defaults to llama-3.3-70b-versatile.
+
+- SPRING_BOOT_BASE_URL
+  Optional. Defaults to http://localhost:8081.
+
+- SALON_SERVICES_PATH
+  Optional. Defaults to /api/services. Used by app/services/salon_service.py
+  when loading services and prices for greeting/start-conversation responses.
+
+Typical local setup on Windows PowerShell:
+
+  .\venv\Scripts\Activate.ps1
+  pip install -r requirements.txt
+  uvicorn app.main:app --reload --port 8000
+
+Swagger UI:
+
+  http://localhost:8000/docs
+
+The local .env file may hold environment-specific values. Secrets must not be
+committed to source control or copied into documentation.
+
+
+3. FASTAPI ENTRY POINT AND API LAYER
+------------------------------------
+
+app/main.py
+  - Creates the FastAPI application named "Salon AI Service".
+  - Configures Python logging at INFO level.
+  - Includes the router from app/api/routes.py.
+
+app/api/schemas.py
+  - Defines Pydantic request and response models.
+  - ChatRequest: query and user_id.
+  - ChatResponse: response.
+  - ChatSessionStartRequest: user_id.
+  - ChatSessionStartResponse: started.
+  - ChatLogoutRequest: user_id.
+  - ChatLogoutResponse: cleared_sessions.
+
+app/api/routes.py
+  - POST /chat
+    Accepts a query and MongoDB user ID, runs the chatbot graph, and returns
+    the chatbot response.
+
+  - POST /chat/session/start
+    Starts a new internal chatbot session for a user. The generated session ID
+    remains server-side and is intentionally not returned to the caller.
+
+  - POST /chat/logout
+    Clears the user's internal chatbot session and temporary conversation
+    state.
+
+
+4. CONVERSATION MEMORY
+----------------------
+
+app/agents/conversation_memory.py
+
+This module stores temporary chatbot memory inside the FastAPI process.
+
+Internal dictionaries:
+
+- _sessions
+  Maps internal generated UUID session IDs to shared state dictionaries.
+
+- _user_sessions
+  Maps MongoDB user IDs to internal generated UUID session IDs.
+
+- _lock
+  Prevents concurrent threads from modifying the in-memory dictionaries at
+  the same time.
+
+Lifecycle:
+
+1. User logs in or registers through the frontend.
+2. The frontend calls POST /chat/session/start with the MongoDB user ID.
+3. start_user_session(user_id) generates a new internal UUID.
+4. If that user had an older session, the older state is removed.
+5. Each POST /chat request sends only query and user_id.
+6. load_state(user_id, query) finds the internal session automatically.
+7. save_state(user_id, state) preserves the current workflow step.
+8. On logout, POST /chat/logout calls clear_user_sessions(user_id).
+9. The internal UUID and shared conversational state are erased.
+
+Important production note:
+
+The current store exists only in Python process memory. It is suitable for
+local development and one FastAPI process. For multiple workers, containers,
+or servers, replace it with Redis or another shared session store. Do not use
+MongoDB booking records as temporary chat state unless long-term conversation
+storage is explicitly required.
+
+
+5. SHARED AGENT STATE
+---------------------
+
+app/agents/state.py
+
+create_state(query, user_id) creates the dictionary passed between agents.
+
+Fields:
+
+- query
+  The user's latest message.
+
+- intent
+  booking, salon_info, or general.
+
+- intent_confidence
+  Classifier confidence value.
+
+- relevance_score
+  LLM-calculated relevance score from 0.0 to 1.0 for how related the query is
+  to Luxe Salon operations or starting a salon booking conversation.
+
+- action
+  More specific requested operation, such as check_availability.
+
+- response
+  Final text returned to the caller.
+
+- step
+  Current booking state-machine step.
+
+- options
+  Available stylists and slots shown to the user.
+
+- selected_stylist
+  The chosen stylist object.
+
+- selected_slot
+  The chosen start time.
+
+- user_id
+  MongoDB customer ID.
+
+- booking_context
+  Contains booking date and requested service.
+
+- data
+  Stores additional results, including the created booking response.
+
+
+6. GRAPH ORCHESTRATION
+----------------------
+
+app/graph/langgraph_builder.py
+
+run_graph(query, user_id) performs the chatbot orchestration:
+
+1. Load temporary state for the user.
+2. Replace state["query"] with the latest message.
+3. Call router_agent.route(state).
+4. Route by state["intent"]:
+   - booking -> booking_agent(state)
+   - salon_info -> salon_info_agent(state)
+   - anything else -> guarded general response
+5. Save updated temporary state.
+6. Return state.
+
+Important clarification:
+
+The file is named langgraph_builder.py and langgraph is installed, but the
+current implementation does not build or compile a LangGraph StateGraph. It
+uses normal Python conditionals as a lightweight manual orchestrator.
+
+
+7. INTENT CLASSIFICATION AND ROUTING
+------------------------------------
+
+app/agents/intent_classifier.py
+
+classify_intent(query) builds a prompt for the Groq LLM. It asks the model to
+return JSON with:
+
+  {
+    "intent": "booking",
+    "confidence": 0.98,
+    "relevance_score": 0.98,
+    "action": "check_availability"
+  }
+
+Supported prompt categories:
+
+- BOOKING
+  Book appointment, stylist availability, slots, reschedule, and cancel.
+
+- SALON_INFO
+  Pricing, opening hours, location, and services.
+  Greetings and conversation starters such as "hi", "hello", "hey", and
+  "good morning" are classified as salon_info with action "greeting" so the
+  chatbot can welcome the user and show services/prices.
+
+- GENERAL
+  Everything else.
+
+The code removes Markdown code fences and calls json.loads(). If parsing fails,
+it falls back to:
+
+  {
+    "intent": "general",
+    "confidence": 0.5,
+    "action": "general"
+  }
+
+Current limitation:
+
+The generate_response(prompt) call occurs before the try block. A Groq network
+or API error can escape classify_intent() instead of using the JSON fallback.
+The parser also assumes the LLM response is a string and does not validate
+allowed intent values or required fields.
+
+app/agents/router_agent.py
+
+route(state) preserves multi-turn booking behavior:
+
+- If state["step"] is an active booking step, the router forces booking intent
+  and does not classify the reply again.
+- Otherwise, it calls classify_intent(state["query"]) and stores intent,
+  confidence, relevance_score, and action.
+
+Active booking steps:
+
+- AWAIT_DATE
+- AWAIT_SERVICE
+- AWAIT_STYLIST_SELECTION
+- AWAIT_SLOT_SELECTION
+- CONFIRM_BOOKING
+
+This is important because replies such as "2026-06-10", "Ajai", and "10:00"
+are booking answers, even though those short replies may not independently look
+like booking requests to the LLM.
+
+
+8. BOOKING AGENT STATE MACHINE
+------------------------------
+
+app/agents/booking_agent.py
+
+The booking agent implements a multi-turn workflow.
+
+Step 1: Initial booking request
+  Example user query:
+
+    book an appointment
+
+  If no YYYY-MM-DD date appears in the message:
+
+    step = AWAIT_DATE
+    response = Which date would you like to book? Please use YYYY-MM-DD.
+
+Step 2: Date
+  Example:
+
+    2026-06-10
+
+  The date is validated using datetime.strptime().
+
+  If no service exists:
+
+    step = AWAIT_SERVICE
+    response = Which service would you like to book?
+
+Step 3: Service
+  Example:
+
+    Haircut
+
+  The service is stored in booking_context. If the user reached this step from
+  the greeting service menu before choosing a date, the agent asks for the date
+  before loading stylists.
+
+  When date and service are both known, the agent calls:
+
+    GET {SPRING_BOOT_BASE_URL}/api/bookings/stylists/availability?date=...
+
+  It expects stylist data and displays stylist names.
+
+Step 4: Stylist selection
+  Example:
+
+    Ajai
+
+  The agent matches the user's reply against stylist name or stylist ID. It
+  first looks for slots embedded in the selected stylist object. If no slots
+  are embedded, it calls:
+
+    GET {SPRING_BOOT_BASE_URL}/api/bookings/slots?stylistId=...&date=...
+
+  It displays available slots and moves to AWAIT_SLOT_SELECTION.
+
+Step 5: Slot selection
+  Example:
+
+    10:00
+
+  The slot must exactly match an available option. The agent moves to
+  CONFIRM_BOOKING.
+
+Step 6: Confirmation
+  Example:
+
+    yes
+
+  Accepted confirmations:
+
+    confirm, confirmed, yes, y
+
+  The agent creates a Spring Boot booking:
+
+    POST {SPRING_BOOT_BASE_URL}/api/bookings
+
+  Example payload:
+
+    {
+      "userId": "mongo-user-id",
+      "stylistId": "stylist-id",
+      "date": "2026-06-10",
+      "startTime": "10:00",
+      "endTime": "11:00",
+      "serviceType": "Haircut"
+    }
+
+  The current Python code calculates endTime as one hour after startTime.
+  After confirmation or cancellation, booking workflow fields are reset.
+
+
+9. SALON INFO AND GENERAL RAG AGENTS
+------------------------------------
+
+app/agents/salon_info_agent.py
+  - Receives salon-info requests such as pricing, location, opening hours,
+    and services.
+  - For action "greeting", calls app/services/salon_service.py get_services()
+    and returns a markdown table containing Service and Price columns.
+  - Stores the loaded services in state["options"]["services"] and moves the
+    workflow to AWAIT_SERVICE so the user's selected service continues into
+    the existing booking workflow.
+  - For other salon-info requests, delegates the response to rag_agent(state).
+
+app/agents/rag_agent.py
+  - Calls retrieve(state["query"]).
+  - Joins retrieved document chunks into context.
+  - Prompts Groq to answer based only on salon context.
+  - Stores generated text in state["response"].
+  - Returns a user-friendly fallback response if retrieval or generation
+    raises an exception.
+
+app/data/documents/test.txt
+  - Current salon knowledge source.
+  - Contains salon contact information, offered services, stylist details,
+    FAQs, promotions, and reviews.
+
+
+10. RAG AND FAISS FILES
+-----------------------
+
+app/core/ingest.py
+  - Loads .txt and .md files from app/data/documents.
+  - Splits documents into 300-word chunks with 50-word overlap.
+  - Generates all-MiniLM-L6-v2 sentence-transformer embeddings.
+  - Builds a FAISS IndexFlatL2 vector index.
+  - Saves index.bin and metadata.pkl under app/data/faiss_index.
+
+To run ingestion manually:
+
+  python -m app.core.ingest
+
+app/core/embeddings.py
+  - Loads all-MiniLM-L6-v2.
+  - Generates an embedding for runtime search queries.
+
+app/core/vector_store.py
+  - Creates a new in-memory FAISS IndexFlatL2(384).
+  - Holds an in-memory documents list.
+  - Supports add_documents() and search().
+
+app/core/retriever.py
+  - Embeds a query and searches app/core/vector_store.py.
+
+Current RAG limitation:
+
+ingest.py saves a persisted FAISS index and metadata, but vector_store.py does
+not load those saved files at application startup. No startup code currently
+calls add_documents() either. Therefore the runtime vector store is empty
+unless another process explicitly populates it. The ingestion pipeline and
+runtime retrieval pipeline need to be connected before RAG is production-ready.
+
+Also note that vector_store.search() does not filter FAISS index value -1,
+which FAISS may return when fewer than k documents exist.
+
+
+11. GROQ LLM CLIENT
+-------------------
+
+app/llm/groq_client.py
+
+generate_response(prompt, response_format=None):
+
+1. Uses the configured GROQ_MODEL.
+2. Sends one user-role message to the Groq chat completions API.
+3. Optionally forwards response_format.
+4. Returns response.choices[0].message.content.
+5. Logs and re-raises API exceptions.
+
+The current classifier calls generate_response(prompt) without requesting
+structured JSON response mode, even though the client supports a
+response_format parameter.
+
+
+12. SPRING BOOT CLIENT
+----------------------
+
+app/services/booking_service.py
+
+This is the FastAPI-to-Spring-Boot HTTP client.
+
+Functions:
+
+- get_available_slots(stylist_id, date)
+  Calls GET /api/bookings/slots.
+
+- get_available_stylists(date)
+  Calls GET /api/bookings/stylists/availability.
+
+- create_booking(payload)
+  Calls POST /api/bookings.
+
+app/services/salon_service.py
+
+This is the FastAPI-to-Spring-Boot services/prices client.
+
+Functions:
+
+- get_services()
+  Calls GET {SPRING_BOOT_BASE_URL}{SALON_SERVICES_PATH}. The default path is
+  /api/services. The response may be a direct array or an object with services
+  under services, data, content, or items.
+
+
+13. FRONTEND CHAT SESSION LIFECYCLE
+-----------------------------------
+
+frontend/lib/api.ts
+
+After successful frontend login:
+
+  POST FastAPI /chat/session/start
+  body: { "user_id": "<MongoDB user ID>" }
+
+After successful frontend registration:
+
+  POST FastAPI /chat/session/start
+  body: { "user_id": "<MongoDB user ID>" }
+
+On frontend logout:
+
+  POST FastAPI /chat/logout
+  body: { "user_id": "<MongoDB user ID>" }
+
+The frontend catches chatbot-service errors during login and logout so a
+temporary FastAPI outage does not prevent account login or local logout.
+
+Current assistant chat call:
+
+  POST FastAPI /chat
+  body: { "query": "...", "user_id": "<MongoDB user ID>" }
+
+frontend/components/ChatAssistant.tsx renders assistant markdown tables as
+compact HTML tables. This is used by the greeting services response so service
+names and prices are aligned in the chat bubble.
+
+
+14. LOGGING
+-----------
+
+app/main.py configures:
+
+  level = INFO
+  format = timestamp, level, logger name, message
+
+Logs currently include:
+
+- Graph start and completion step.
+- Router decision.
+- Continued booking workflow step.
+- Booking action and sanitized booking fields.
+- Spring Boot HTTP URL, method, parameters, and response status.
+- Groq failures.
+- RAG failures.
+- Chatbot session start and logout cleanup count.
+
+The classifier also currently uses print() for raw LLM response and JSON parse
+debugging. Raw LLM output can be useful locally, but production systems should
+use structured logging and avoid logging sensitive user messages unless
+required and protected.
+
+
+15. CURRENT KNOWN GAPS
+----------------------
+
+These are observations from the current repository, not changes made by this
+documentation task.
+
+1. Missing Java availability endpoint
+
+   Python calls:
+
+     GET /api/bookings/stylists/availability?date=...
+
+   The current Spring Boot controllers do not expose this endpoint. The Java
+   code exposes:
+
+     GET /api/stylists
+     GET /api/bookings/slots?stylistId=...&date=...
+
+   The chatbot booking flow cannot list stylists successfully until the
+   contract is aligned.
+
+2. RAG persisted index is not loaded at runtime
+
+   ingest.py saves index.bin and metadata.pkl, but vector_store.py starts with
+   an empty in-memory index.
+
+3. Classifier error handling remains fragile
+
+   Groq failures can escape before JSON parsing fallback executes. Parsed JSON
+   fields are not validated.
+
+4. Session storage is process-local
+
+   Use Redis or another shared store before running multiple FastAPI workers.
+
+5. Authentication is not enforced by FastAPI
+
+   POST /chat, /chat/session/start, and /chat/logout trust a user_id supplied by
+   the request caller. In production, derive user identity from an authenticated
+   token rather than trusting the request body.
+
+6. Spring Security currently permits all requests
+
+   SecurityConfig disables CSRF and allows every request without
+   authentication. This is acceptable only for controlled development.
+
+7. Sensitive Spring configuration is committed
+
+   application.properties currently contains a MongoDB connection URI with
+   credentials. Move it to environment variables or a secret manager and
+   rotate the exposed credentials.
+
+8. Password handling is not production-safe
+
+   Spring services currently compare stored passwords directly. Passwords
+   should be hashed using a strong password hashing algorithm.
+
+9. LangGraph is not yet used as a graph framework
+
+   The current graph builder is a manual Python router. This is valid for the
+   present flow but should not be described as a compiled LangGraph workflow.
+
+
+16. RECOMMENDED PRODUCTION DIRECTION
+------------------------------------
+
+- Align the Java stylist availability endpoint with the Python client.
+- Connect runtime RAG retrieval to the saved FAISS index and metadata.
+- Validate classifier JSON with a Pydantic model and use structured output.
+- Replace in-memory session dictionaries with Redis.
+- Authenticate FastAPI requests and derive user ID from a verified token.
+- Enable Spring Boot authentication and authorization.
+- Move secrets out of committed configuration.
+- Hash stored passwords.
+- Add automated integration tests for Python-to-Java booking flow.
+- Decide whether to keep manual orchestration or implement a real LangGraph
+  StateGraph with explicit nodes and conditional edges.
+

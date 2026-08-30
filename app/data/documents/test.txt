@@ -1,0 +1,53 @@
+Salon Name: Radiance Salon & Spa
+Location: 23, Main Street, Chennai
+Phone: 8000000001
+Email: contact@radiancesalon.com
+
+Services Offered:
+- Haircut (Men/Women/Children)
+- Hair Coloring (Basic, Highlights, Balayage)
+- Hair Spa & Treatment
+- Facials (Classic, Anti-aging, Brightening)
+- Manicure & Pedicure
+- Bridal Makeup Packages
+- Massage Therapy (Head, Shoulder, Full Body)
+
+Stylists:
+1. Name: Ajai
+   Age: 28
+   Gender: Male
+   Rating: 4.5
+   Shift: 10:00 AM - 4:00 PM
+   Status: AVAILABLE
+   Specialization: Men's haircut, beard styling
+
+2. Name: Priya
+   Age: 32
+   Gender: Female
+   Rating: 4.7
+   Shift: 12:00 PM - 8:00 PM
+   Status: AVAILABLE
+   Specialization: Bridal makeup, hair coloring
+
+Customer FAQs:
+Q: Do I need to book an appointment?
+A: Yes, appointments are recommended to avoid waiting.
+
+Q: What payment methods do you accept?
+A: Cash, credit/debit cards, and UPI.
+
+Q: Do you offer home services?
+A: Yes, bridal packages include home service options.
+
+Q: Can I cancel or reschedule my booking?
+A: Yes, cancellations or rescheduling must be done at least 2 hours before the appointment.
+
+Promotions:
+- 20% off on Hair Spa every Wednesday
+- Free manicure with bridal package bookings
+- Loyalty program: Earn points for every visit
+
+Reviews:
+- "Ajai gave me the best haircut I've had in years!"
+- "Priya’s bridal makeup was flawless, highly recommend."
+- "The staff is friendly and the salon is very clean."

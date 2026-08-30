@@ -1,0 +1,862 @@
+SALON APPLICATION API DOCUMENTATION
+===================================
+
+Document purpose
+----------------
+This document records the HTTP APIs currently present in the repository.
+
+Services:
+
+- FastAPI chatbot service: http://localhost:8000
+- Spring Boot business service: http://localhost:8081
+- Next.js frontend: http://localhost:3000
+
+FastAPI Swagger UI:
+
+  http://localhost:8000/docs
+
+Important:
+
+- The MongoDB user ID is used as user_id in FastAPI requests and userId in
+  Spring Boot booking payloads.
+- FastAPI internal chatbot session UUIDs are intentionally hidden from clients.
+- Current Spring Security permits all requests. The Authorization header is
+  not currently enforced by the Java service.
+
+
+PART A: FASTAPI CHATBOT SERVICE
+===============================
+
+1. Start or reset chatbot session
+---------------------------------
+
+Endpoint:
+
+  POST /chat/session/start
+
+Purpose:
+
+  Creates a new temporary server-side conversation session for a user.
+  If the user already has a session, the previous conversation memory is
+  deleted and replaced. The internal session UUID is not returned.
+
+Request body:
+
+  {
+    "user_id": "6a12dac99727683175d33cf8"
+  }
+
+Response body:
+
+  {
+    "started": true
+  }
+
+Frontend behavior:
+
+  frontend/lib/api.ts calls this automatically after successful user login or
+  registration.
+
+
+2. Send chatbot message
+-----------------------
+
+Endpoint:
+
+  POST /chat
+
+Purpose:
+
+  Sends one user message into the agent workflow. FastAPI automatically loads
+  conversation memory using user_id.
+
+Request body:
+
+  {
+    "query": "book an appointment",
+    "user_id": "6a12dac99727683175d33cf8"
+  }
+
+Response body:
+
+  {
+    "response": "Which date would you like to book? Please use YYYY-MM-DD."
+  }
+
+Multi-turn booking example:
+
+Request 1:
+
+  {
+    "query": "book an appointment",
+    "user_id": "6a12dac99727683175d33cf8"
+  }
+
+Request 2:
+
+  {
+    "query": "2026-06-10",
+    "user_id": "6a12dac99727683175d33cf8"
+  }
+
+Request 3:
+
+  {
+    "query": "Haircut",
+    "user_id": "6a12dac99727683175d33cf8"
+  }
+
+Request 4:
+
+  {
+    "query": "Ajai",
+    "user_id": "6a12dac99727683175d33cf8"
+  }
+
+Request 5:
+
+  {
+    "query": "10:00",
+    "user_id": "6a12dac99727683175d33cf8"
+  }
+
+Request 6:
+
+  {
+    "query": "yes",
+    "user_id": "6a12dac99727683175d33cf8"
+  }
+
+Notes:
+
+- Use YYYY-MM-DD for chatbot booking dates.
+- Slot replies must exactly match a displayed available time.
+- user_id is required by the current Pydantic schema.
+- The server creates an internal session automatically if /chat is called
+  before /chat/session/start. Calling /chat/session/start after login remains
+  the intended lifecycle.
+- Greetings such as "hi" are classified as salon_info with action "greeting".
+  The chatbot loads services/prices and returns them as a markdown table with
+  Service and Price columns. The frontend chat bubble renders that table as an
+  aligned HTML table.
+
+
+3. Clear chatbot memory on logout
+---------------------------------
+
+Endpoint:
+
+  POST /chat/logout
+
+Purpose:
+
+  Deletes the user's internal chatbot session and temporary conversation
+  memory.
+
+Request body:
+
+  {
+    "user_id": "6a12dac99727683175d33cf8"
+  }
+
+Response body when a session existed:
+
+  {
+    "cleared_sessions": 1
+  }
+
+Response body when no session existed:
+
+  {
+    "cleared_sessions": 0
+  }
+
+Frontend behavior:
+
+  frontend/lib/api.ts calls this automatically before removing local user
+  login storage.
+
+
+PART B: SPRING BOOT USER API
+============================
+
+Base path:
+
+  /api/user
+
+
+1. Register user
+----------------
+
+Endpoint:
+
+  POST /api/user/register
+
+Request body:
+
+  {
+    "name": "Harish",
+    "email": "harish@example.com",
+    "phone": "9000000000",
+    "password": "example-password",
+    "confirmPassword": "example-password"
+  }
+
+Response:
+
+  User document.
+
+Behavior:
+
+- Rejects duplicate email.
+- Rejects mismatched password and confirmPassword.
+- Stores role as USER.
+- Initializes loyaltyPoints to 50.
+
+
+2. Login user
+-------------
+
+Endpoint:
+
+  POST /api/user/login
+
+Request body:
+
+  {
+    "email": "harish@example.com",
+    "password": "example-password"
+  }
+
+Response:
+
+  User document.
+
+Current behavior:
+
+  The service currently returns the user object rather than a JWT.
+
+
+3. Get user profile
+-------------------
+
+Endpoint:
+
+  GET /api/user/{id}
+
+Example:
+
+  GET /api/user/6a12dac99727683175d33cf8
+
+Response:
+
+  User document.
+
+
+4. Get user loyalty points
+--------------------------
+
+Endpoint:
+
+  GET /api/user/{userId}/points
+
+Response example:
+
+  50
+
+
+5. Get user rewards
+-------------------
+
+Endpoint:
+
+  GET /api/user/{userId}/rewards
+
+Response:
+
+  Array of reward documents.
+
+
+6. Get user reward summary
+--------------------------
+
+Endpoint:
+
+  GET /api/user/{userId}/reward-summary
+
+Purpose:
+
+  Returns the user's current loyalty points, owned rewards, and catalog of
+  available rewards with eligibility.
+
+Response example:
+
+  {
+    "loyaltyPoints": 75,
+    "rewardsOwnedCount": 1,
+    "ownedRewards": [],
+    "availableRewards": [
+      {
+        "rewardId": "reward-id",
+        "rewardName": "Free Service",
+        "description": "Redeem on a future visit",
+        "pointsRequired": 50,
+        "eligible": true
+      }
+    ]
+  }
+
+Frontend behavior:
+
+  The dashboard uses this response to show the user's eligible reward header
+  and the rewards redemption table.
+
+
+7. Redeem user reward
+---------------------
+
+Endpoint:
+
+  POST /api/user/{userId}/redeem-reward/{rewardId}
+
+Response:
+
+  Reward document.
+
+Frontend behavior:
+
+  The user dashboard displays the reward catalog in a table and only enables
+  row-level redemption for eligible rewards.
+
+
+PART C: SPRING BOOT STYLIST API
+===============================
+
+1. List stylists
+----------------
+
+Endpoint:
+
+  GET /api/stylists
+
+Response example:
+
+  [
+    {
+      "id": "stylist-id",
+      "name": "Ajai",
+      "age": 28,
+      "address": "Chennai",
+      "phone": "9000000001",
+      "gender": "Male",
+      "rating": 4.5,
+      "shiftStart": "10:00",
+      "shiftEnd": "16:00",
+      "status": "AVAILABLE",
+      "feedbacks": []
+    }
+  ]
+
+
+PART C2: SPRING BOOT SERVICES API
+=================================
+
+1. List salon services
+----------------------
+
+Endpoint:
+
+  GET /api/services
+
+Purpose:
+
+  Returns the salon services and prices displayed by the frontend Services
+  section, booking form service dropdown, and chatbot greeting response.
+
+Accepted response shapes:
+
+  The current frontend and FastAPI clients accept either a direct array or an
+  object containing services in one of these array keys:
+
+  services, data, content, items
+
+Response example:
+
+  [
+    {
+      "serviceId": "service-id",
+      "serviceName": "Haircut",
+      "description": "Precision cut and finish",
+      "price": 300
+    }
+  ]
+
+Frontend configuration:
+
+  NEXT_PUBLIC_SERVICES_ENDPOINT may override the default /api/services path.
+
+FastAPI configuration:
+
+  SALON_SERVICES_PATH may override the default /api/services path.
+
+
+PART D: SPRING BOOT BOOKING API
+===============================
+
+Base path:
+
+  /api/bookings
+
+
+1. Create booking
+-----------------
+
+Endpoint:
+
+  POST /api/bookings
+
+Request body:
+
+  {
+    "userId": "6a12dac99727683175d33cf8",
+    "stylistId": "stylist-id",
+    "date": "2026-06-10",
+    "startTime": "10:00",
+    "endTime": "11:00",
+    "serviceType": "Haircut"
+  }
+
+Optional DTO field:
+
+  userPhone
+
+Response:
+
+  Saved booking document.
+
+Behavior:
+
+- Rejects an already-booked stylist/date/startTime combination.
+- Rejects unknown user ID.
+- Copies phone number from the persisted user record.
+- Sets status to CONFIRMED.
+- Sets paymentStatus to PENDING.
+- Sets rewardUsed to false.
+- Stores createdAt.
+
+
+2. List all bookings for user
+-----------------------------
+
+Endpoint:
+
+  GET /api/bookings/user/{userId}
+
+Response:
+
+  Array of booking documents.
+
+
+3. List current bookings for user
+---------------------------------
+
+Endpoint:
+
+  GET /api/bookings/user/{userId}/current
+
+Response:
+
+  Array containing bookings with status CONFIRMED.
+
+
+4. List booking history for user
+--------------------------------
+
+Endpoint:
+
+  GET /api/bookings/user/{userId}/history
+
+Response:
+
+  Array containing bookings with status COMPLETED.
+
+
+5. List all bookings
+--------------------
+
+Endpoint:
+
+  GET /api/bookings
+
+Response:
+
+  Array of all booking documents.
+
+Intended consumer:
+
+  Admin UI.
+
+
+6. List bookings by stylist
+---------------------------
+
+Endpoint:
+
+  GET /api/bookings/stylist/{stylistId}
+
+Response:
+
+  Array of booking documents.
+
+
+7. List detailed bookings for admin
+-----------------------------------
+
+Endpoint:
+
+  GET /api/bookings/admin/detailed
+
+Response example:
+
+  [
+    {
+      "id": "booking-id",
+      "userName": "Harish",
+      "userPhone": "9000000000",
+      "stylistName": "Ajai",
+      "date": "2026-06-10",
+      "startTime": "10:00",
+      "status": "CONFIRMED"
+    }
+  ]
+
+
+8. Mark booking completed
+-------------------------
+
+Endpoint:
+
+  PUT /api/bookings/{id}/complete
+
+Response:
+
+  Updated booking document.
+
+Behavior:
+
+- Rejects unknown booking ID.
+- Rejects a booking already marked COMPLETED.
+- Changes status to COMPLETED.
+
+
+9. Get available slots
+----------------------
+
+Endpoint:
+
+  GET /api/bookings/slots?stylistId={stylistId}&date={YYYY-MM-DD}
+
+Example:
+
+  GET /api/bookings/slots?stylistId=stylist-id&date=2026-06-10
+
+Response example:
+
+  [
+    "10:00",
+    "11:00",
+    "12:00"
+  ]
+
+Behavior:
+
+- Loads stylist shiftStart and shiftEnd.
+- Generates hourly slots before shiftEnd.
+- Removes blocked booking slots.
+- Rejects unknown stylist ID.
+
+
+PART E: SPRING BOOT FEEDBACK API
+================================
+
+1. Submit feedback
+------------------
+
+Endpoint:
+
+  POST /api/feedback
+
+Request body:
+
+  {
+    "bookingId": "booking-id",
+    "userId": "6a12dac99727683175d33cf8",
+    "stylistId": "stylist-id",
+    "comment": "Great service",
+    "rating": 5
+  }
+
+Response:
+
+  Feedback submitted
+
+Behavior:
+
+- Booking must exist.
+- Booking status must be accepted by the current Spring Boot service.
+- Duplicate feedback is rejected.
+- Stylist must exist.
+- Stylist keeps at most the latest 20 feedback entries.
+- Booking feedbackGiven is set to true.
+
+Frontend behavior:
+
+  After successful feedback submission, the dashboard hides the feedback form
+  immediately for that booking. This also handles cancelled bookings if the
+  response does not immediately return feedbackGiven=true.
+
+
+PART F: SPRING BOOT ADMIN API
+==============================
+
+Base path:
+
+  /api/admin
+
+
+1. Admin login
+--------------
+
+Endpoint:
+
+  POST /api/admin/login
+
+Request body:
+
+  {
+    "email": "admin@example.com",
+    "password": "example-password"
+  }
+
+Response:
+
+  Admin document.
+
+
+2. Update booking payment, add-ons, and reward usage
+----------------------------------------------------
+
+Endpoint:
+
+  PUT /api/admin/booking/{id}
+
+Request body:
+
+  {
+    "paymentStatus": "COMPLETED",
+    "addOns": ["Hair spa"],
+    "rewardUsed": false
+  }
+
+Response:
+
+  Updated booking document.
+
+Behavior:
+
+- Rejects unknown booking ID.
+- Updates paymentStatus, addOns, and rewardUsed.
+- On the first transition to paymentStatus COMPLETED:
+  - Stores paymentCompletedAt.
+  - Sets booking status to COMPLETED.
+  - Adds 25 loyalty points.
+  - Creates FREE_SERVICE rewards while loyalty points are at least 50.
+
+
+3. List today's bookings
+------------------------
+
+Endpoint:
+
+  GET /api/admin/bookings/today
+
+Response:
+
+  Array of bookings whose date matches the server's current date.
+
+
+4. Search users by name
+-----------------------
+
+Endpoint:
+
+  GET /api/admin/users/search?name={name}
+
+Example:
+
+  GET /api/admin/users/search?name=hari
+
+Response:
+
+  Array of users whose names contain the supplied text, case-insensitively.
+
+
+PART G: PYTHON-TO-JAVA INTERNAL CALLS
+=====================================
+
+The FastAPI chatbot service calls Spring Boot through
+app/services/booking_service.py.
+
+
+1. Create confirmed chatbot booking
+-----------------------------------
+
+Python function:
+
+  create_booking(payload)
+
+Java endpoint:
+
+  POST /api/bookings
+
+Status:
+
+  Implemented on both sides.
+
+
+2. Fetch slots for selected stylist
+-----------------------------------
+
+Python function:
+
+  get_available_slots(stylist_id, date)
+
+Java endpoint:
+
+  GET /api/bookings/slots?stylistId=...&date=...
+
+Status:
+
+  Implemented on both sides.
+
+
+3. Fetch available stylists for date
+------------------------------------
+
+Python function:
+
+  get_available_stylists(date)
+
+Python requests:
+
+  GET /api/bookings/stylists/availability?date=...
+
+Status:
+
+  CONTRACT GAP. The current Java controllers do not expose this endpoint.
+
+Impact:
+
+  The chatbot booking flow cannot advance from service selection to stylist
+  selection until the Python and Java API contract is aligned.
+
+Related Java endpoints that currently exist:
+
+  GET /api/stylists
+  GET /api/bookings/slots?stylistId=...&date=...
+
+
+4. Fetch salon services and prices
+----------------------------------
+
+Python function:
+
+  get_services()
+
+Python file:
+
+  app/services/salon_service.py
+
+Java endpoint:
+
+  GET /api/services
+
+Status:
+
+  Implemented on the FastAPI client side. The path defaults to /api/services
+  and can be overridden by SALON_SERVICES_PATH.
+
+
+PART H: FRONTEND API CLIENT MAP
+===============================
+
+frontend/lib/api.ts currently calls:
+
+Spring Boot:
+
+- GET  /api/services
+- GET  /api/stylists
+- POST /api/user/login
+- POST /api/user/register
+- POST /api/bookings
+- GET  /api/user/{userId}
+- GET  /api/user/{userId}/points
+- GET  /api/user/{userId}/rewards
+- GET  /api/user/{userId}/reward-summary
+- POST /api/user/{userId}/redeem-reward/{rewardId}
+- GET  /api/bookings/user/{userId}
+- GET  /api/bookings/stylist/{stylistId}
+- GET  /api/bookings/user/{userId}/current
+- GET  /api/bookings/user/{userId}/history
+- POST /api/feedback
+- GET  /api/bookings/slots?stylistId=...&date=...
+- POST /api/admin/login
+- GET  /api/bookings/admin/detailed
+- GET  /api/bookings
+- GET  /api/admin/bookings/today
+- GET  /api/admin/users/search?name=...
+- PUT  /api/bookings/{id}/complete
+- PUT  /api/admin/booking/{id}
+
+FastAPI:
+
+- POST /chat/session/start
+- POST /chat/logout
+- POST /chat
+
+Current chatbot request body:
+
+  {
+    "query": "...",
+    "user_id": "..."
+  }
+
+Current chatbot response body:
+
+  {
+    "response": "..."
+  }
+
+
+PART I: IMPORTANT SECURITY NOTES
+================================
+
+The current code is development-oriented. Before production:
+
+1. Remove MongoDB credentials from committed application.properties and rotate
+   exposed credentials.
+
+2. Hash user and admin passwords. Do not store or compare plain-text passwords.
+
+3. Enable authentication and authorization in Spring Security.
+
+4. Authenticate FastAPI requests and derive user identity from a verified
+   token. Do not trust arbitrary user_id request bodies in production.
+
+5. Restrict CORS to known frontend origins.
+
+6. Avoid returning password fields in user and admin API responses.
+
+7. Replace process-local FastAPI session memory with Redis when scaling beyond
+   a single FastAPI process.
+
